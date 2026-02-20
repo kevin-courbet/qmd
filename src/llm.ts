@@ -726,7 +726,7 @@ export class LlamaCpp implements LLM {
   // Qwen3 reranker template adds ~200 tokens overhead (system prompt, tags, etc.)
   // Chunks are max 800 tokens, so 800 + 200 + query ≈ 1100 tokens typical.
   // Use 2048 for safety margin. Still 17× less than auto (40960).
-  private static readonly RERANK_CONTEXT_SIZE = 2048;
+  private static readonly RERANK_CONTEXT_SIZE = 4096;
 
   private async ensureRerankContexts(): Promise<Awaited<ReturnType<LlamaModel["createRankingContext"]>>[]> {
     if (this.rerankContexts.length === 0) {
@@ -971,7 +971,7 @@ export class LlamaCpp implements LLM {
       // DO NOT use greedy decoding (temp=0) - causes infinite loops
       const result = await session.prompt(prompt, {
         grammar,
-        maxTokens: 600,
+        maxTokens: 250,
         temperature: 0.7,
         topK: 20,
         topP: 0.8,
@@ -1003,6 +1003,40 @@ export class LlamaCpp implements LLM {
 
       // Filter out lex entries if not requested
       const filtered = includeLexical ? queryables : queryables.filter(q => q.type !== 'lex');
+
+      // Cap total expansions to avoid excessive search queries.
+      // Distribute evenly across types for balanced retrieval.
+      const MAX_EXPANSIONS = 8;
+      if (filtered.length > MAX_EXPANSIONS) {
+        const byType = new Map<string, Queryable[]>();
+        for (const q of filtered) {
+          const arr = byType.get(q.type) ?? [];
+          arr.push(q);
+          byType.set(q.type, arr);
+        }
+        const types = [...byType.keys()];
+        const perType = Math.max(1, Math.floor(MAX_EXPANSIONS / types.length));
+        const capped: Queryable[] = [];
+        for (const t of types) {
+          capped.push(...byType.get(t)!.slice(0, perType));
+        }
+        // Fill remaining slots round-robin
+        while (capped.length < MAX_EXPANSIONS) {
+          let added = false;
+          for (const t of types) {
+            const all = byType.get(t)!;
+            const used = capped.filter(q => q.type === t).length;
+            if (used < all.length) {
+              capped.push(all[used]!);
+              added = true;
+              if (capped.length >= MAX_EXPANSIONS) break;
+            }
+          }
+          if (!added) break;
+        }
+        if (capped.length > 0) return capped;
+      }
+
       if (filtered.length > 0) return filtered;
 
       const fallback: Queryable[] = [
@@ -1038,8 +1072,15 @@ export class LlamaCpp implements LLM {
       textToDoc.set(doc.text, { file: doc.file, index });
     });
 
-    // Extract just the text for ranking
-    const texts = documents.map((doc) => doc.text);
+    // Truncate documents that would overflow the rerank context window.
+    // Estimate tokens as chars/4; reserve space for query + template overhead (~300 tokens).
+    const maxDocTokens = LlamaCpp.RERANK_CONTEXT_SIZE - Math.ceil(query.length / 4) - 300;
+    const maxDocChars = Math.max(maxDocTokens * 4, 200); // floor at 200 chars
+
+    // Extract just the text for ranking (with truncation safety)
+    const texts = documents.map((doc) =>
+      doc.text.length > maxDocChars ? doc.text.slice(0, maxDocChars) : doc.text
+    );
 
     // Split documents across contexts for parallel evaluation.
     // Each context has its own sequence with a lock, so parallelism comes
